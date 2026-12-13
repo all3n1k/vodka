@@ -694,6 +694,14 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Natural loops by block membership, and the values made in a loop that
+/// are read outside it, with the loop's index.
+#[derive(Default)]
+struct LoopEscapes {
+    bodies: Vec<Vec<bool>>,
+    values: Vec<(u32, usize)>,
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -1439,17 +1447,13 @@ impl Module {
         }
     }
 
+    /// A constant index is the same in every lane. A `waveReadLaneFirst` is
+    /// not taken here: it is uniform only among the lanes of its own
+    /// iteration, and read after a loop that lanes leave at different
+    /// iterations it differs between them. [`Module::fold_uniform_wave_reads`]
+    /// decides it with the loops in view.
     fn is_wave_uniform_handle_index(&self, v: V) -> bool {
-        if self.int_k(v).is_some() {
-            return true;
-        }
-        let V::Inst(i) = v else {
-            return false;
-        };
-        let Op::Call(f, _) = &self.insts[i as usize].op else {
-            return false;
-        };
-        self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+        self.int_k(v).is_some()
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -6453,6 +6457,7 @@ impl Module {
                 def_block[p as usize] = b;
             }
         }
+        let escaping = self.loop_escaping_values(tree.as_ref());
         let op_uniform = |id: u32, uni: &[bool]| -> bool {
             let is_u = |v: V| match v {
                 V::Const(_) | V::Global(_) | V::Func(_) => true,
@@ -6627,11 +6632,100 @@ impl Module {
                     changed = true;
                 }
             }
+            // Temporal divergence: lanes leave a loop with a divergent branch
+            // at different iterations, so a value made in it and read after
+            // it holds each lane's own last iteration, though it is uniform
+            // within any one iteration (a `waveReadLaneFirst` in a waterfall).
+            let divergent: Vec<bool> = escaping
+                .bodies
+                .iter()
+                .map(|body| {
+                    body.iter().enumerate().any(|(x, &inside)| {
+                        inside
+                            && matches!(self.blocks[x].term, Some(Term::CondBr(V::Inst(c), _, _)) if !uni[c as usize])
+                    })
+                })
+                .collect();
+            for &(id, l) in &escaping.values {
+                if divergent[l] && uni[id as usize] {
+                    uni[id as usize] = false;
+                    changed = true;
+                }
+            }
             if !changed {
                 break;
             }
         }
         uni
+    }
+
+    /// The natural loops and, for each, the values made in it that are read
+    /// outside it (a phi's incoming value is read in its predecessor).
+    fn loop_escaping_values(&self, tree: Option<&Tree>) -> LoopEscapes {
+        let n = self.blocks.len();
+        let mut out = LoopEscapes::default();
+        let Some(tree) = tree else {
+            return out;
+        };
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                def_block[i as usize] = b;
+            }
+        }
+        for latch in 0..n {
+            if tree.idom[latch] == usize::MAX {
+                continue;
+            }
+            for &head in successors(self.blocks[latch].term).iter() {
+                if !Self::dominates(&tree.idom, head, latch) {
+                    continue;
+                }
+                let mut body = vec![false; n];
+                body[head] = true;
+                let mut stack = Vec::new();
+                if !body[latch] {
+                    body[latch] = true;
+                    stack.push(latch);
+                }
+                while let Some(x) = stack.pop() {
+                    for &p in &tree.preds[x] {
+                        if !body[p] && tree.idom[p] != usize::MAX {
+                            body[p] = true;
+                            stack.push(p);
+                        }
+                    }
+                }
+                let l = out.bodies.len();
+                let mut seen = vec![false; self.insts.len()];
+                let mut read_at = |v: V, at: usize| {
+                    if let V::Inst(d) = v {
+                        let db = def_block[d as usize];
+                        if db != usize::MAX && body[db] && !body[at] && !seen[d as usize] {
+                            seen[d as usize] = true;
+                            out.values.push((d, l));
+                        }
+                    }
+                };
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    for &i in &blk.phis {
+                        if let Op::Phi(incoming) = &self.insts[i as usize].op {
+                            for &(v, pred) in incoming {
+                                read_at(v, pred.min(n - 1));
+                            }
+                        }
+                    }
+                    for &i in &blk.body {
+                        for_each_operand(&self.insts[i as usize].op, |v| read_at(v, b));
+                    }
+                    if let Some(Term::CondBr(c, _, _)) = blk.term {
+                        read_at(c, b);
+                    }
+                }
+                out.bodies.push(body);
+            }
+        }
+        out
     }
 
     /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform,
@@ -12882,6 +12976,61 @@ mod pr3145_tests {
         };
         assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
         assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+    }
+
+    #[test]
+    fn wave_read_lane_first_in_a_divergent_loop_is_not_uniform_after_it() {
+        // Lanes leave the loop at different iterations, each keeping the
+        // `waveReadLaneFirst` of its own last iteration: after the loop the
+        // value differs between lanes, though it is uniform inside.
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k11 = m.i32(11);
+        let u_undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let x = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+        let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+        let leave = m.cmp(hdr, pred::IULT, tid, i_next);
+        m.terminate(hdr, Term::CondBr(leave, exit, hdr));
+        m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+
+        let heap = m.emit_dx_op(exit, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[x, bfalse, btrue]);
+        let ann = m.emit_dx_op(exit, "annotateHandle", Attr::ReadNone, h_ty, 216, &[heap, props]);
+        let load = m.emit_dx_op(exit, "rawBufferLoad.i32", Attr::ReadOnly, r_ty, 139, &[ann, k0, u_undef, mask1, k4]);
+        let v = m.extract(exit, load, 0);
+        let _w = m.call(exit, writes, vec![v, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let nu = m.blocks[exit].body.iter().find_map(|&id| {
+            if let Op::Call(f, args) = &m.insts[id as usize].op
+                && m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+            {
+                return m.int_k(args[3]).map(|(_, v)| v != 0);
+            }
+            None
+        });
+        assert_eq!(nu, Some(true), "a lane-first read leaving a divergent loop must keep nonUniformIndex");
     }
 
     #[test]
