@@ -53,10 +53,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, title_buffer(out, size))
 }
 
 /// See [`GetModuleFileNameW`].
@@ -64,10 +61,7 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(path.as_bytes(), title_buffer(out, size))
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -77,6 +71,18 @@ fn title_path(module: *mut c_void) -> Option<String> {
         module as usize
     };
     Some(runtime::image_path(base)?.to_string_lossy().into_owned())
+}
+
+/// The title's output buffer of `size` elements. A null or empty buffer is
+/// empty here: `from_raw_parts_mut` with a null pointer is undefined
+/// behaviour even for length 0, and `GetModuleFileName(h, NULL, 0)` is a
+/// legal call that must fail with `ERROR_INSUFFICIENT_BUFFER`.
+fn title_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() || size == 0 {
+        return &mut [];
+    }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
