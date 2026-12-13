@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -657,6 +657,11 @@ struct Page {
 #[derive(Default)]
 struct Physical {
     next_page: usize,
+    /// Numbers the title has freed, given out again before `next_page`
+    /// grows: the title keeps a page number in 21 bits ([`FRAMES`]), so
+    /// numbers that only ever grow would, after enough allocate/free
+    /// cycles, truncate onto the numbers of live pages.
+    free_numbers: BTreeSet<usize>,
     pages: HashMap<usize, Page>,
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
@@ -848,10 +853,24 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
-    let first = physical.next_page;
-    physical.next_page += n * FRAMES;
+    let fresh = n.saturating_sub(physical.free_numbers.len());
+    let fits = fresh
+        .checked_mul(FRAMES)
+        .and_then(|frames| physical.next_page.checked_add(frames))
+        .is_some_and(|past| past <= MAX_NUMBER);
+    if !fits {
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers the title can hold");
+        drop(physical);
+        // SAFETY: checked non-null.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
-        let number = first + index * FRAMES;
+        let number = physical.free_numbers.pop_first().unwrap_or_else(|| {
+            let number = physical.next_page;
+            physical.next_page += FRAMES;
+            number
+        });
         physical.pages.insert(number, Page { section: section.clone(), place: None });
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
@@ -864,6 +883,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
+/// One past the last page number the title's `number >> 4` keeps in 21 bits.
+const MAX_NUMBER: usize = (1 << 21) * FRAMES;
+
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if pages.is_null() {
@@ -872,7 +894,10 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        let number = unsafe { *pages.add(i) };
+        if physical.pages.remove(&number).is_some() {
+            physical.free_numbers.insert(number);
+        }
     }
     1
 }
